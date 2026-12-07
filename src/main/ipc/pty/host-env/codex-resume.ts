@@ -12,6 +12,7 @@ import { CODEX_RESUME_AUTH_UNAVAILABLE_MESSAGE, codexHomePathsEqual } from './co
 import type { PrepareCodexSessionResume } from './types'
 
 export const CODEX_WINDOWS_RESTART_UNAVAILABLE = 'codex_windows_shared_history_restart_unavailable'
+export const CODEX_WINDOWS_RESTART_KEPT_RUNNING = `${CODEX_WINDOWS_RESTART_UNAVAILABLE}:kept`
 
 export type CodexResumeLaunch = {
   codexResumeHome: Extract<CodexSessionResumePreparation, { outcome: 'resume' }> | null

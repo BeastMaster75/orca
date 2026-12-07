@@ -1,0 +1,250 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+type TabEntry = { id: string; generation?: number; ptyId?: string | null }
+const { storeState, toastError, requestTerminalPaneRecovery } = vi.hoisted(() => {
+  const state: {
+    deleteStateByWorktreeId: Record<string, unknown>
+    tabsByWorktree: Record<string, TabEntry[]>
+    terminalLayoutsByTabId: Record<string, { ptyIdsByLeafId?: Record<string, string> }>
+    codexRestartNoticeByPtyId: Record<string, { restartRequested?: true; dismissed?: true }>
+    dismissCodexRestartNotices: ReturnType<typeof vi.fn>
+    replaceTerminalLayoutPanePtyId: ReturnType<typeof vi.fn>
+  } = {
+    deleteStateByWorktreeId: {},
+    tabsByWorktree: {},
+    terminalLayoutsByTabId: {},
+    codexRestartNoticeByPtyId: {},
+    dismissCodexRestartNotices: vi.fn((ptyIds: string[]) => {
+      for (const id of ptyIds) {
+        if (state.codexRestartNoticeByPtyId[id]) {
+          state.codexRestartNoticeByPtyId[id] = { dismissed: true }
+        }
+      }
+    }),
+    replaceTerminalLayoutPanePtyId: vi.fn((tabId: string, leafId: string, ptyId: string) => {
+      const layout = state.terminalLayoutsByTabId[tabId]
+      if (layout) {
+        layout.ptyIdsByLeafId = { ...layout.ptyIdsByLeafId, [leafId]: ptyId }
+      }
+    })
+  }
+  return { storeState: state, toastError: vi.fn(), requestTerminalPaneRecovery: vi.fn() }
+})
+
+vi.mock('@/store/index', () => ({ useAppStore: { getState: () => storeState } }))
+vi.mock('@/store', () => ({ useAppStore: { getState: () => storeState } }))
+vi.mock('sonner', () => ({ toast: { error: toastError } }))
+vi.mock('@/hooks/ipc-events/agent-status/agent-status-startup-snapshot', () => ({
+  isAgentStatusStartupSnapshotReady: () => true,
+  awaitAgentStatusStartupSnapshot: async () => {}
+}))
+vi.mock('../../render-health/recovery/terminal-pane-recovery', () => ({
+  requestTerminalPaneRecovery
+}))
+
+import {
+  CODEX_WINDOWS_RESTART_KEPT_RUNNING,
+  CODEX_WINDOWS_RESTART_UNAVAILABLE,
+  windowsCodexRestartRefusalText
+} from '@/lib/agent-session/accounts/agent-account-restart-startup'
+import { bindStartFreshSpawn } from './fresh-spawn-start'
+import { connectIpcPty } from '../../pty-transport/ipc/ipc-pty-connect'
+import type { ConnectPanePtySession } from '../connect-pane-pty-session'
+import type { PtyTransport } from '../../pty-transport/pty-transport-types'
+
+const WORKTREE_ID = 'repo::/wt'
+const TAB_ID = 'tab-1'
+const LEAF_ID = '11111111-1111-4111-8111-111111111111'
+const OLD_PTY_ID = 'repo::/wt@@old-codex'
+
+function makeSession() {
+  let callbacks: Parameters<PtyTransport['connect']>[0]['callbacks'] = {}
+  let boundPtyId: string | null = null
+  let replacedPtyId: string | null = OLD_PTY_ID
+  const waitTeardowns: (() => void)[] = []
+  const noop = () => {}
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: tests refusal recovery transitions on the session bag.
+  const session = {
+    pane: { id: 1, leafId: LEAF_ID, terminal: {} },
+    cacheKey: `${TAB_ID}:${LEAF_ID}`,
+    pendingSpawnKey: `${TAB_ID}:${LEAF_ID}`,
+    runtimeEnvironmentId: null,
+    tabGeneration: 1,
+    terminalRecoveryGeneration: 1,
+    terminalRecoveryInstance: { id: 'rec-1' },
+    transportStreamGeneration: 1,
+    authoritativeReattachGeneration: 0,
+    remotePtyIncarnationId: null,
+    cols: 80,
+    rows: 24,
+    disposed: false,
+    userRestart: true,
+    pendingReplacedPtyId: replacedPtyId,
+    claimPendingReplacedPtyId: () => {
+      const id = replacedPtyId
+      replacedPtyId = session.pendingReplacedPtyId = null
+      return id
+    },
+    paneStartup: { command: 'codex', launchAgent: 'codex' },
+    pendingStartupCommand: { command: 'codex' },
+    transportOptions: {
+      worktreeId: WORKTREE_ID,
+      tabId: TAB_ID,
+      leafId: LEAF_ID,
+      command: 'codex',
+      launchAgent: 'codex' as const,
+      startupCommandDelivery: 'shell-ready' as const
+    },
+    waitTeardowns,
+    deps: {
+      worktreeId: WORKTREE_ID,
+      tabId: TAB_ID,
+      isVisibleRef: { current: true },
+      paneTransportsRef: { current: new Map() },
+      consumeSuppressedPtyExit: vi.fn(() => true),
+      updateTabPtyId: vi.fn(),
+      clearTabPtyId: vi.fn(),
+      releaseResumeInPlace: vi.fn()
+    },
+    clearPaneMode2031State: noop,
+    clearHiddenOutputRestoreState: noop,
+    resetFreshSpawnFollowOutput: noop,
+    groundInputModesForNewProcess: noop,
+    prepareFreshShellViewportForSpawn: noop,
+    shouldDeclareHiddenAtSpawn: () => false,
+    mergeStartupEnvWithPaneIdentity: (env: Record<string, string>) => env,
+    buildColdRestoreAgentResumeStartup: () => null,
+    beginReattachLiveDataDeferral: noop,
+    finishReattachLiveDataDeferral: noop,
+    clearRegisteredStartupLaunchConfig: noop,
+    noteBoundProcessIncarnation: noop,
+    settlePaneAttachAttempt: vi.fn(),
+    reportError: vi.fn(),
+    handleReattachResult: vi.fn(async () => true),
+    captureTransportOutputCallbacks: (onError: (msg: string) => void) => ({
+      generation: (session.transportStreamGeneration += 1),
+      launchContext: {},
+      callbacks: { onData: noop, onExit: noop, onError }
+    })
+  } as unknown as ConnectPanePtySession
+  // oxlint-disable-next-line typescript/consistent-type-assertions -- SAFETY: drives real connectIpcPty through a minimal transport wrapper.
+  const transport = {
+    connect: (options: Parameters<PtyTransport['connect']>[0]) =>
+      connectIpcPty(options, {
+        transportOptions: session.transportOptions,
+        handlers: {
+          registerData: noop,
+          registerExit: () => true,
+          unregisterData: noop,
+          unregisterAll: noop,
+          clearAccumulatedState: noop
+        },
+        isDestroyed: () => session.disposed,
+        isExpectedExitCurrent: () => false,
+        ownsPtyId: (id) => boundPtyId === id,
+        bind: (id) => (boundPtyId = id),
+        isCurrent: (id) => !session.disposed && boundPtyId === id,
+        setCallbacks: (next) => (callbacks = next),
+        getCallbacks: () => callbacks
+      }),
+    getPtyId: () => boundPtyId,
+    isConnected: () => boundPtyId !== null
+  } as unknown as PtyTransport
+  session.transport = transport
+  session.deps.paneTransportsRef.current.set(1, transport)
+  bindStartFreshSpawn(session)
+  return session
+}
+
+describe('Windows Codex restart refusal recovery', () => {
+  const spawnMock = vi.fn()
+  const killMock = vi.fn(async () => undefined)
+  const forgetStalePanesMock = vi.fn(async () => undefined)
+
+  beforeEach(() => {
+    spawnMock.mockReset()
+    killMock.mockClear()
+    forgetStalePanesMock.mockClear()
+    toastError.mockClear()
+    requestTerminalPaneRecovery.mockClear()
+    storeState.tabsByWorktree = { [WORKTREE_ID]: [{ id: TAB_ID, generation: 1, ptyId: null }] }
+    storeState.terminalLayoutsByTabId = { [TAB_ID]: { ptyIdsByLeafId: {} } }
+    storeState.codexRestartNoticeByPtyId = { [OLD_PTY_ID]: { restartRequested: true } }
+    vi.stubGlobal('window', {
+      api: {
+        codexAccounts: { forgetStalePanes: forgetStalePanesMock },
+        pty: {
+          spawn: spawnMock,
+          kill: killMock,
+          onData: () => () => {},
+          onReplay: () => () => {},
+          onExit: () => () => {},
+          declarePendingPaneSerializer: async () => 1,
+          clearPendingPaneSerializer: async () => undefined,
+          settlePaneSerializer: async () => undefined
+        }
+      }
+    })
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('reattaches the kept PTY on a pre-stop refusal without showing Terminal error', async () => {
+    spawnMock
+      .mockRejectedValueOnce(new Error(CODEX_WINDOWS_RESTART_KEPT_RUNNING))
+      .mockResolvedValueOnce({ id: OLD_PTY_ID, isReattach: true })
+    const session = makeSession()
+    await session.startFreshSpawn()
+    await vi.waitFor(() => expect(session.handleReattachResult).toHaveBeenCalledTimes(1))
+    expect(spawnMock.mock.calls[0]?.[0]).toMatchObject({ replacesPtyId: OLD_PTY_ID })
+    expect(spawnMock.mock.calls[1]?.[0]).toMatchObject({
+      sessionId: OLD_PTY_ID,
+      command: undefined
+    })
+    expect(spawnMock.mock.calls[1]?.[0]?.launchAgent).toBeUndefined()
+    expect(spawnMock.mock.calls[1]?.[0]?.replacesPtyId).toBeUndefined()
+    expect(session.reportError).not.toHaveBeenCalled()
+    expect(session.deps.consumeSuppressedPtyExit).toHaveBeenCalledWith(OLD_PTY_ID)
+    expect(storeState.codexRestartNoticeByPtyId[OLD_PTY_ID]?.dismissed).toBe(true)
+    expect(forgetStalePanesMock).toHaveBeenCalledWith({ ptyIds: [OLD_PTY_ID] })
+    expect(toastError).toHaveBeenCalledWith(windowsCodexRestartRefusalText(), {
+      id: 'codex-restart-shared-windows-history'
+    })
+    expect(killMock).not.toHaveBeenCalled()
+    expect(requestTerminalPaneRecovery).not.toHaveBeenCalled()
+  })
+
+  it('rebinds a parked tab or kills a closed tab PTY if unmounted mid-refusal', async () => {
+    let rejectSpawn!: (error: Error) => void
+    spawnMock.mockImplementationOnce(() => new Promise((_, reject) => (rejectSpawn = reject)))
+    const parked = makeSession()
+    const parkedAttempt = parked.startFreshSpawn()
+    parked.disposed = true
+    rejectSpawn(new Error(CODEX_WINDOWS_RESTART_KEPT_RUNNING))
+    await expect(parkedAttempt).resolves.toBe(OLD_PTY_ID)
+    expect(parked.deps.updateTabPtyId).toHaveBeenCalledWith(TAB_ID, OLD_PTY_ID)
+    expect(storeState.terminalLayoutsByTabId[TAB_ID]?.ptyIdsByLeafId?.[LEAF_ID]).toBe(OLD_PTY_ID)
+    expect(killMock).not.toHaveBeenCalled()
+
+    storeState.terminalLayoutsByTabId = { [TAB_ID]: { ptyIdsByLeafId: {} } }
+    spawnMock.mockImplementationOnce(() => new Promise((_, reject) => (rejectSpawn = reject)))
+    const closed = makeSession()
+    const closedAttempt = closed.startFreshSpawn()
+    storeState.tabsByWorktree[WORKTREE_ID] = []
+    closed.disposed = true
+    rejectSpawn(new Error(CODEX_WINDOWS_RESTART_KEPT_RUNNING))
+    await expect(closedAttempt).resolves.toBeNull()
+    await vi.waitFor(() => expect(killMock).toHaveBeenCalledWith(OLD_PTY_ID, { replaced: true }))
+  })
+
+  it('keeps post-stop refusals on the pane error path without reattaching', async () => {
+    spawnMock.mockRejectedValueOnce(new Error(CODEX_WINDOWS_RESTART_UNAVAILABLE))
+    const session = makeSession()
+    await expect(session.startFreshSpawn()).resolves.toBeNull()
+    await Promise.resolve()
+    expect(spawnMock).toHaveBeenCalledTimes(1)
+    expect(session.reportError).toHaveBeenCalledWith(windowsCodexRestartRefusalText())
+    expect(session.settlePaneAttachAttempt).toHaveBeenCalledWith('failed')
+    expect(session.handleReattachResult).not.toHaveBeenCalled()
+    expect(requestTerminalPaneRecovery).not.toHaveBeenCalled()
+  })
+})

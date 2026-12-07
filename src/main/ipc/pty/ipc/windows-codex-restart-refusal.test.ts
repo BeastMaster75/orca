@@ -9,7 +9,10 @@ import { getDefaultSettings } from '../../../../shared/orca-profiles/constants'
 import { getLocalPtyProvider } from '../provider/registry'
 import { DaemonPtyInventoryObservation } from '../../../daemon/providers/adapter/daemon-pty-inventory-observation'
 import { createCodexSessionResumeLaunchPreparation } from '../../../codex/history/resume/codex-session-resume-launch-preparation'
-import { CODEX_WINDOWS_RESTART_UNAVAILABLE } from '../host-env/codex-resume'
+import {
+  CODEX_WINDOWS_RESTART_KEPT_RUNNING,
+  CODEX_WINDOWS_RESTART_UNAVAILABLE
+} from '../host-env/codex-resume'
 import * as writerLocks from '../../../codex/history/shared-store/codex-thread-writer-locks'
 
 it.each(['original writer is unproven', 'destination lock folder is a file'])(
@@ -131,7 +134,7 @@ it('keeps the old native Windows Codex PTY when its resume cannot be verified', 
           replacesPtyId: 'pty-old',
           resumeProviderSession
         })
-      ).rejects.toThrow('codex_windows_shared_history_restart_unavailable')
+      ).rejects.toThrow(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
     }
     await expect(
       runPtyIpcSpawn(deps, {
@@ -142,7 +145,7 @@ it('keeps the old native Windows Codex PTY when its resume cannot be verified', 
         shellOverride: 'wsl.exe',
         replacesPtyId: 'pty-host'
       })
-    ).rejects.toThrow('codex_windows_shared_history_restart_unavailable')
+    ).rejects.toThrow(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
     await expect(
       runPtyIpcSpawn(deps, {
         cols: 80,
@@ -163,7 +166,7 @@ it('keeps the old native Windows Codex PTY when its resume cannot be verified', 
           shellOverride: 'wsl.exe',
           replacesPtyId
         })
-      ).rejects.toThrow('codex_windows_shared_history_restart_unavailable')
+      ).rejects.toThrow(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
     }
     const restartLegacyWsl = () =>
       runPtyIpcSpawn(deps, {
@@ -183,9 +186,42 @@ it('keeps the old native Windows Codex PTY when its resume cannot be verified', 
       new Map([['pty-legacy-wsl', 'wsl-generation']])
     )
     inventory.end(oldListing)
-    await expect(restartLegacyWsl()).rejects.toThrow(
-      'codex_windows_shared_history_restart_unavailable'
-    )
+    await expect(restartLegacyWsl()).rejects.toThrow(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
+    const stoppedPtyIds: string[] = []
+    const postStopDeps: PtySpawnIpcDeps = {
+      ...deps,
+      stopReplacedPty: async (ptyId) => {
+        stoppedPtyIds.push(ptyId)
+      },
+      prepareCodexResumeHome: ({ providerSession, accountRestart }) =>
+        providerSession
+          ? {
+              providerSession,
+              preparation: (async () => {
+                await accountRestart?.stop()
+                throw new Error(CODEX_WINDOWS_RESTART_UNAVAILABLE)
+              })()
+            }
+          : null
+    }
+    const postStopError = await runPtyIpcSpawn(postStopDeps, {
+      cols: 80,
+      rows: 24,
+      launchAgent: 'codex',
+      command: `codex resume ${id}`,
+      replacesPtyId: 'pty-host',
+      resumeProviderSession: {
+        key: 'session_id',
+        id,
+        transcriptPath: `\\\\?\\D:\\.codex\\sessions\\2026\\12\\04\\rollout-2026-12-04T00-00-00-${id}.jsonl`
+      }
+    }).catch((error: unknown) => error)
+    expect(stoppedPtyIds).toEqual(['pty-host'])
+    expect(postStopError).toBeInstanceOf(Error)
+    if (!(postStopError instanceof Error)) {
+      throw new Error('Expected post-stop refusal error')
+    }
+    expect(postStopError.message).toBe(CODEX_WINDOWS_RESTART_UNAVAILABLE)
   } finally {
     Object.defineProperty(process, 'platform', { configurable: true, value: realPlatform })
     runtimeProof.mockRestore()

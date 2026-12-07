@@ -21,7 +21,10 @@ import { refuseClosedPaneSpawn } from './closed-pane-spawn-refusal'
 import { resolveStablePaneOwner } from '../pane/stable-owner'
 import { excludeReplacedPaneOwner } from '../pane/replaced-pane-owner'
 import { readCodexRestartOwner } from '../host-env/codex-restart-runtime'
-import { CODEX_WINDOWS_RESTART_UNAVAILABLE } from '../host-env/codex-resume'
+import {
+  CODEX_WINDOWS_RESTART_KEPT_RUNNING,
+  CODEX_WINDOWS_RESTART_UNAVAILABLE
+} from '../host-env/codex-resume'
 import { dropAgentResumeArgvFromCommand } from '../../../../shared/agent-launch/startup/agent-resume-argv-drop'
 import { normalizeAgentProviderSession } from '../../../../shared/agent-session/lifecycle/agent-session-resume'
 import { THREAD_LOCK_NAME } from '../../../codex/history/shared-store/codex-thread-lock-probe-scripts'
@@ -32,7 +35,9 @@ async function replacePty(
   replacesPtyId: string
 ): Promise<PreparedCodexResumeHome | null> {
   const { deps, args } = ctx
+  let stopStarted = false
   const stop = async () => {
+    stopStarted = true
     ctx.replacedPaneOwner = await stopReplacedPaneOwner(deps, {
       replacesPtyId,
       paneKey: resolveEarlyPaneKey(args),
@@ -62,7 +67,7 @@ async function replacePty(
     dropAgentResumeArgvFromCommand({ command: args.command, agent: 'codex', providerSession })
       .status !== 'dropped'
   ) {
-    throw new Error(CODEX_WINDOWS_RESTART_UNAVAILABLE)
+    throw new Error(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
   }
   const prepared = deps.prepareCodexResumeHome({
     launchAgent: 'codex',
@@ -81,8 +86,21 @@ async function replacePty(
       }
     }
   })
-  if (!prepared || (await prepared.preparation)?.outcome !== 'resume' || !ctx.replacedPaneOwner) {
-    throw new Error(CODEX_WINDOWS_RESTART_UNAVAILABLE)
+  try {
+    if (!prepared || (await prepared.preparation)?.outcome !== 'resume' || !ctx.replacedPaneOwner) {
+      throw new Error(
+        stopStarted ? CODEX_WINDOWS_RESTART_UNAVAILABLE : CODEX_WINDOWS_RESTART_KEPT_RUNNING
+      )
+    }
+  } catch (error) {
+    if (
+      !stopStarted &&
+      error instanceof Error &&
+      error.message === CODEX_WINDOWS_RESTART_UNAVAILABLE
+    ) {
+      throw new Error(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
+    }
+    throw error
   }
   return prepared
 }

@@ -32,6 +32,7 @@ import { toast } from 'sonner'
 import { translate } from '@/i18n/i18n'
 
 export const CODEX_WINDOWS_RESTART_UNAVAILABLE = 'codex_windows_shared_history_restart_unavailable'
+export const CODEX_WINDOWS_RESTART_KEPT_RUNNING = `${CODEX_WINDOWS_RESTART_UNAVAILABLE}:kept`
 
 export type AgentAccountRestartStartup = {
   command: string
@@ -69,6 +70,7 @@ export function refuseUnverifiedWindowsCodexRestart(
 
 export function showWindowsCodexRestartRefusal(ptyId: string): true {
   useAppStore.getState().dismissCodexRestartNotices([ptyId])
+  void window.api.codexAccounts?.forgetStalePanes?.({ ptyIds: [ptyId] }).catch(() => {})
   toast.error(windowsCodexRestartRefusalText(), { id: 'codex-restart-shared-windows-history' })
   return true
 }
@@ -82,6 +84,75 @@ export function windowsCodexRestartRefusalText(t = translate): string {
 
 export function readWindowsCodexRestartRefusal(error: string): string | null {
   return error.includes(CODEX_WINDOWS_RESTART_UNAVAILABLE) ? windowsCodexRestartRefusalText() : null
+}
+
+export function isWindowsCodexRestartKeptRunning(error: string): boolean {
+  return error.includes(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
+}
+
+const RESTART_STARTUP_TRANSPORT_KEYS = [
+  'command',
+  'commandDelivery',
+  'startupCommandDelivery',
+  'launchConfig',
+  'resumeProviderSession',
+  'resumeOrigin',
+  'launchToken',
+  'launchAgent',
+  'agentLaunch',
+  'freshAgentLaunch'
+] as const
+
+type KeptCodexRestartSession = {
+  userRestart?: boolean
+  disposed?: boolean
+  transportStreamGeneration?: number
+  paneStartup?: unknown
+  pendingStartupCommand?: unknown
+  pane: { leafId: string }
+  tabGeneration?: number
+  transportOptions?: Partial<Record<(typeof RESTART_STARTUP_TRANSPORT_KEYS)[number], unknown>>
+  deps: {
+    worktreeId: string
+    tabId: string
+    consumeSuppressedPtyExit: (ptyId: string) => boolean
+    updateTabPtyId: (tabId: string, ptyId: string) => void
+  }
+}
+
+export function settleKeptWindowsCodexRestartPty(
+  keptPtyId: string,
+  session: KeptCodexRestartSession,
+  attemptGeneration: number,
+  cleanup: () => void,
+  reattachMounted: () => void
+): string | null {
+  session.userRestart = false
+  cleanup()
+  session.deps.consumeSuppressedPtyExit(keptPtyId)
+  showWindowsCodexRestartRefusal(keptPtyId)
+  if (!session.disposed && attemptGeneration === session.transportStreamGeneration) {
+    session.paneStartup = session.pendingStartupCommand = null
+    if (session.transportOptions) {
+      for (const key of RESTART_STARTUP_TRANSPORT_KEYS) {
+        session.transportOptions[key] = undefined
+      }
+    }
+    reattachMounted()
+    return null
+  }
+  const state = useAppStore.getState()
+  const { worktreeId, tabId } = session.deps
+  const tab = state.tabsByWorktree[worktreeId]?.find((t) => t.id === tabId)
+  const leafPtyId = state.terminalLayoutsByTabId[tabId]?.ptyIdsByLeafId?.[session.pane.leafId]
+  if (tab && (tab.generation ?? 0) === (session.tabGeneration ?? 0) && !leafPtyId) {
+    session.deps.updateTabPtyId(tabId, keptPtyId)
+    state.replaceTerminalLayoutPanePtyId?.(tabId, session.pane.leafId, keptPtyId)
+    return keptPtyId
+  }
+  // Pane closed or rebound while the refusal was in flight; stop the kept PTY so it cannot orphan.
+  void window.api.pty.kill(keptPtyId, { replaced: true }).catch(() => {})
+  return null
 }
 
 /**
