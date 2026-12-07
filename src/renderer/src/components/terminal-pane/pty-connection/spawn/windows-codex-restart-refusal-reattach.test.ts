@@ -5,7 +5,13 @@ const { storeState, toastError, requestTerminalPaneRecovery } = vi.hoisted(() =>
   const state: {
     deleteStateByWorktreeId: Record<string, unknown>
     tabsByWorktree: Record<string, TabEntry[]>
-    terminalLayoutsByTabId: Record<string, { ptyIdsByLeafId?: Record<string, string> }>
+    terminalLayoutsByTabId: Record<
+      string,
+      {
+        root?: { type: 'leaf'; leafId: string }
+        ptyIdsByLeafId?: Record<string, string>
+      }
+    >
     codexRestartNoticeByPtyId: Record<string, { restartRequested?: true; dismissed?: true }>
     dismissCodexRestartNotices: ReturnType<typeof vi.fn>
     replaceTerminalLayoutPanePtyId: ReturnType<typeof vi.fn>
@@ -234,6 +240,23 @@ describe('Windows Codex restart refusal recovery', () => {
     rejectSpawn(new Error(CODEX_WINDOWS_RESTART_KEPT_RUNNING))
     await expect(closedAttempt).resolves.toBeNull()
     await vi.waitFor(() => expect(killMock).toHaveBeenCalledWith(OLD_PTY_ID, { replaced: true }))
+
+    killMock.mockClear()
+    storeState.tabsByWorktree[WORKTREE_ID] = [{ id: TAB_ID, generation: 1, ptyId: 'pty-sibling' }]
+    storeState.terminalLayoutsByTabId = {
+      [TAB_ID]: {
+        root: { type: 'leaf', leafId: '22222222-2222-4222-8222-222222222222' },
+        ptyIdsByLeafId: {}
+      }
+    }
+    spawnMock.mockImplementationOnce(() => new Promise((_, reject) => (rejectSpawn = reject)))
+    const closedLeaf = makeSession()
+    const closedLeafAttempt = closedLeaf.startFreshSpawn()
+    closedLeaf.disposed = true
+    rejectSpawn(new Error(CODEX_WINDOWS_RESTART_KEPT_RUNNING))
+    await expect(closedLeafAttempt).resolves.toBeNull()
+    await vi.waitFor(() => expect(killMock).toHaveBeenCalledWith(OLD_PTY_ID, { replaced: true }))
+    expect(closedLeaf.deps.updateTabPtyId).not.toHaveBeenCalled()
   })
 
   it('keeps post-stop refusals on the pane error path without reattaching', async () => {

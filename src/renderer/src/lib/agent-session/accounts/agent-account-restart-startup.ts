@@ -15,6 +15,7 @@ import { getLocalProjectExecutionRuntimeContext } from '@/runtime/hosts/prefligh
 import { repoMatchesHostIdentity } from '@/store/repos/repo-host-identity'
 import { isSessionHeldByAnotherPane } from '@/lib/agent-session/identity/claude-session-pane-holders'
 import { makePaneKey } from '../../../../../shared/workspace-layout/stable-pane-id'
+import { collectLeafIds } from '../../../../../shared/workspace-layout/terminal-topology/terminal-pane-layout-tree'
 import { normalizeAgentProviderSession } from '../../../../../shared/agent-session/lifecycle/agent-session-resume'
 import type {
   AgentProviderSessionMetadata,
@@ -90,19 +91,6 @@ export function isWindowsCodexRestartKeptRunning(error: string): boolean {
   return error.includes(CODEX_WINDOWS_RESTART_KEPT_RUNNING)
 }
 
-const RESTART_STARTUP_TRANSPORT_KEYS = [
-  'command',
-  'commandDelivery',
-  'startupCommandDelivery',
-  'launchConfig',
-  'resumeProviderSession',
-  'resumeOrigin',
-  'launchToken',
-  'launchAgent',
-  'agentLaunch',
-  'freshAgentLaunch'
-] as const
-
 type KeptCodexRestartSession = {
   userRestart?: boolean
   disposed?: boolean
@@ -111,7 +99,7 @@ type KeptCodexRestartSession = {
   pendingStartupCommand?: unknown
   pane: { leafId: string }
   tabGeneration?: number
-  transportOptions?: Partial<Record<(typeof RESTART_STARTUP_TRANSPORT_KEYS)[number], unknown>>
+  transportOptions?: Record<string, unknown>
   deps: {
     worktreeId: string
     tabId: string
@@ -119,6 +107,11 @@ type KeptCodexRestartSession = {
     updateTabPtyId: (tabId: string, ptyId: string) => void
   }
 }
+
+const RESTART_STARTUP_KEYS = (
+  'command commandDelivery startupCommandDelivery launchConfig resumeProviderSession ' +
+  'resumeOrigin launchToken launchAgent agentLaunch freshAgentLaunch'
+).split(' ')
 
 export function settleKeptWindowsCodexRestartPty(
   keptPtyId: string,
@@ -134,7 +127,7 @@ export function settleKeptWindowsCodexRestartPty(
   if (!session.disposed && attemptGeneration === session.transportStreamGeneration) {
     session.paneStartup = session.pendingStartupCommand = null
     if (session.transportOptions) {
-      for (const key of RESTART_STARTUP_TRANSPORT_KEYS) {
+      for (const key of RESTART_STARTUP_KEYS) {
         session.transportOptions[key] = undefined
       }
     }
@@ -144,8 +137,12 @@ export function settleKeptWindowsCodexRestartPty(
   const state = useAppStore.getState()
   const { worktreeId, tabId } = session.deps
   const tab = state.tabsByWorktree[worktreeId]?.find((t) => t.id === tabId)
-  const leafPtyId = state.terminalLayoutsByTabId[tabId]?.ptyIdsByLeafId?.[session.pane.leafId]
-  if (tab && (tab.generation ?? 0) === (session.tabGeneration ?? 0) && !leafPtyId) {
+  const layout = state.terminalLayoutsByTabId[tabId]
+  const leafUnbound = !layout?.ptyIdsByLeafId?.[session.pane.leafId]
+  const leafOpen = layout?.root
+    ? collectLeafIds(layout.root).includes(session.pane.leafId) && leafUnbound
+    : leafUnbound && !tab?.ptyId
+  if (tab && (tab.generation ?? 0) === (session.tabGeneration ?? 0) && leafOpen) {
     session.deps.updateTabPtyId(tabId, keptPtyId)
     state.replaceTerminalLayoutPanePtyId?.(tabId, session.pane.leafId, keptPtyId)
     return keptPtyId
